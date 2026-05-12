@@ -1,0 +1,159 @@
+name: "Repro #183435 - pgo.py is_stride_dynamic OOB"
+
+# Reproduce / verify the fix for:
+# https://github.com/pytorch/pytorch/issues/183435
+#
+# test_softmax_zero_nnz_cpu_float32 flaky on dynamo platform because
+# FrameStateSizeEntry.is_stride_dynamic(dim) raises IndexError when
+# dim >= len(self.stride) (e.g. ndim=1 entry queried for ndim=10 tensor).
+#
+# Strategy:
+#   - "unpatched" jobs: install nightly, ensure the bug is present
+#     (revert fix if nightly already includes it), run the probe and test.
+#   - "patched" jobs: install nightly, overwrite pgo.py with the fixed
+#     version from this branch, run the probe and test.
+#
+# Run 5 parallel instances of each to surface flakiness.
+
+on:
+  push:
+    branches: ["repro/183435"]
+  workflow_dispatch:
+
+jobs:
+  # --------------------------------------------------------------------------
+  # UNPATCHED: should trigger IndexError in fast probe
+  # --------------------------------------------------------------------------
+  unpatched:
+    name: "Unpatched – run ${{ matrix.run_id }}"
+    runs-on: ubuntu-22.04
+    continue-on-error: true   # let all matrix jobs run even if some fail
+    strategy:
+      matrix:
+        run_id: [1, 2, 3, 4, 5]
+      fail-fast: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install PyTorch nightly (CPU) + test deps
+        run: |
+          pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cpu
+          pip install expecttest hypothesis
+
+      - name: Introduce bug in pgo.py (revert fix if nightly already has it)
+        run: |
+          python - <<'EOF'
+          import torch, os
+          pgo = os.path.join(os.path.dirname(torch.__file__), "_dynamo", "pgo.py")
+          with open(pgo) as f:
+              src = f.read()
+          # If nightly already contains our fix, revert it to the buggy form.
+          fixed   = "return dim < len(self.stride) and self.stride[dim] is auto_dynamic"
+          buggy   = "return self.stride[dim] is auto_dynamic"
+          if fixed in src:
+              src = src.replace(fixed, buggy)
+              print("Reverted fix -> bug present")
+          elif buggy in src:
+              print("Nightly already has bug (no fix to revert)")
+          else:
+              print("WARNING: unexpected pgo.py content; check the file manually")
+          with open(pgo, "w") as f:
+              f.write(src)
+          EOF
+
+      - name: Fast probe (should raise IndexError)
+        run: |
+          python - <<'EOF'
+          from torch._dynamo.pgo import FrameStateSizeEntry
+          entry = FrameStateSizeEntry.make_tensor(size=(3,), stride=(0,))
+          crashed = False
+          for dim in range(10):
+              try:
+                  entry.is_stride_dynamic(dim)
+              except IndexError as e:
+                  print(f"BUG confirmed: dim={dim} -> IndexError: {e}")
+                  crashed = True
+                  break
+          if not crashed:
+              print("ERROR: expected IndexError but none raised (bug not present?)")
+              import sys; sys.exit(1)
+          EOF
+
+      - name: Run test_softmax_zero_nnz under dynamo
+        env:
+          PYTORCH_TEST_WITH_DYNAMO: "1"
+        # Run from /tmp so cwd doesn't shadow the pip-installed torch
+        run: |
+          cd /tmp
+          python $GITHUB_WORKSPACE/test/test_sparse.py \
+            TestSparseCPU.test_softmax_zero_nnz_cpu_float32 -v
+
+  # --------------------------------------------------------------------------
+  # PATCHED: apply fix from this branch, should always pass
+  # --------------------------------------------------------------------------
+  patched:
+    name: "Patched (fix) – run ${{ matrix.run_id }}"
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        run_id: [1, 2, 3, 4, 5]
+      fail-fast: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install PyTorch nightly (CPU) + test deps
+        run: |
+          pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cpu
+          pip install expecttest hypothesis
+
+      - name: Apply pgo.py fix from this branch
+        run: |
+          python - <<'EOF'
+          import torch, shutil, os
+          dst = os.path.join(os.path.dirname(torch.__file__), "_dynamo", "pgo.py")
+          src = os.path.join(os.environ["GITHUB_WORKSPACE"], "torch", "_dynamo", "pgo.py")
+          shutil.copy(src, dst)
+          # Verify fix is present
+          with open(dst) as f:
+              content = f.read()
+          assert "dim < len(self.stride)" in content, "Fix not found after copy!"
+          print(f"Patched {dst}")
+          EOF
+
+      - name: Fast probe (must not raise IndexError)
+        run: |
+          python - <<'EOF'
+          from torch._dynamo.pgo import FrameStateSizeEntry
+          entry = FrameStateSizeEntry.make_tensor(size=(3,), stride=(0,))
+          for dim in range(10):
+              r = entry.is_stride_dynamic(dim)
+              assert isinstance(r, bool), f"Expected bool, got {r!r}"
+          print("PASS - no IndexError")
+          EOF
+
+      - name: Run test_softmax_zero_nnz under dynamo
+        env:
+          PYTORCH_TEST_WITH_DYNAMO: "1"
+        run: |
+          cd /tmp
+          python $GITHUB_WORKSPACE/test/test_sparse.py \
+            TestSparseCPU.test_softmax_zero_nnz_cpu_float32 -v
+
+      - name: Run new pgo regression tests
+        env:
+          PYTORCH_TEST_WITH_DYNAMO: "1"
+        run: |
+          cd /tmp
+          python $GITHUB_WORKSPACE/test/dynamo/test_pgo.py \
+            PgoTest.test_is_stride_dynamic_no_oob_when_ndim_grows \
+            PgoTest.test_sparse_coo_ndim_change_no_internal_error -v

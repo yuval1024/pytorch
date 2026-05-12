@@ -522,6 +522,44 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(cc_backend.frame_count, 0)  # No recompilation needed
 
 
+    def test_is_stride_dynamic_no_oob_when_ndim_grows(self):
+        # Regression test for: is_stride_dynamic raised IndexError when a
+        # PGO entry was built from an ndim=1 tensor (stride length 1) and then
+        # queried for dim >= 1 during compilation of a higher-ndim tensor.
+        # Fix: added `dim < len(self.stride)` guard in is_stride_dynamic.
+        from torch._dynamo.pgo import FrameStateSizeEntry
+
+        entry = FrameStateSizeEntry.make_tensor(size=(3,), stride=(0,))
+        for dim in range(10):
+            result = entry.is_stride_dynamic(dim)
+            self.assertIsInstance(result, bool)
+
+    def test_sparse_coo_ndim_change_no_internal_error(self):
+        # Regression test for issue #183435: compiling a function first called
+        # with a 1-D sparse COO tensor then a 10-D sparse COO tensor triggered
+        # an IndexError inside pgo.py is_stride_dynamic, surfacing as
+        # InternalTorchDynamoError.
+        cnts = CompileCounter()
+
+        @torch.compile(backend=cnts)
+        def f(x):
+            return x.to_dense()
+
+        t1 = torch.sparse_coo_tensor(
+            torch.zeros(1, 0, dtype=torch.long),
+            torch.zeros(0),
+            (3,),
+        )
+        t10 = torch.sparse_coo_tensor(
+            torch.zeros(10, 0, dtype=torch.long),
+            torch.zeros(0),
+            (0,) * 9 + (3,),
+        )
+        f(t1)
+        self.reset()
+        f(t10)
+
+
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
 

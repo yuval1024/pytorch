@@ -336,7 +336,7 @@ class FrameStateSizeEntry:
             return True
         if self.stride is auto_unset:
             return False
-        return self.stride[dim] is auto_dynamic
+        return dim < len(self.stride) and self.stride[dim] is auto_dynamic
 
     @staticmethod
     def _munge_symint(xs: tuple[int, ...]) -> tuple[AutoDynamic | int, ...]:
